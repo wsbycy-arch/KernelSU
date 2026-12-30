@@ -768,7 +768,7 @@ unhook:
     ret = ksu_lsm_hook(&selinux_inode_setxattr_hook);
     if (ret) {
         pr_err("selinux_hide: init: selinux_inode_setxattr_hook err: %d\n", ret);
-        goto unhook;
+        goto unhook_no_patch;
     }
 
     return 0;
