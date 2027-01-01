@@ -1,7 +1,8 @@
 use anyhow::{Context, Error, Ok, Result, bail};
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{Mode, OFlags, chown, open};
 use rustix::process::setpgid;
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
+use rustix::thread::{Gid, Uid};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fs::{File, OpenOptions, create_dir_all, remove_file, write},
@@ -165,9 +166,10 @@ pub fn is_safe_mode() -> bool {
 
 pub fn get_zip_uncompressed_size(zip_path: &str) -> Result<u64> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
-    let total: u64 = (0..zip.len())
-        .map(|i| zip.by_index(i).unwrap().size())
-        .sum();
+    let mut total: u64 = 0;
+    for i in 0..zip.len() {
+        total += zip.by_index(i)?.size();
+    }
     Ok(total)
 }
 
@@ -229,6 +231,46 @@ fn link_ksud_to_bin() -> Result<()> {
     Ok(())
 }
 
+pub fn stage_daemon_from(staged_exe: impl AsRef<Path>) -> Result<()> {
+    ensure_dir_exists(defs::ADB_DIR)?;
+
+    std::fs::rename(staged_exe.as_ref(), defs::DAEMON_PATH).with_context(|| {
+        format!(
+            "Failed to rename {} to {}",
+            staged_exe.as_ref().display(),
+            defs::DAEMON_PATH
+        )
+    })?;
+    chown(defs::DAEMON_PATH, Some(Uid::ROOT), Some(Gid::ROOT))?;
+    #[cfg(unix)]
+    set_permissions(defs::DAEMON_PATH, Permissions::from_mode(0o755))?;
+
+    Ok(())
+}
+
+/// Finish the remaining install steps without rewriting DAEMON_PATH.
+///
+/// Samsung late-load: the daemon is already staged (see `stage_daemon_from`)
+/// before the module load. Writing /data/adb/ksud *after* the module changed
+/// the loader's security context fails under Samsung KDP/SELinux (the
+/// destination would remain a zero-byte file), so the daemon copy must not
+/// run here.
+pub fn finish_install(libadbroot: Option<PathBuf>) -> Result<()> {
+    restorecon::lsetfilecon(defs::DAEMON_PATH, restorecon::KSU_CON)?;
+    // install binary assets
+    assets::ensure_binaries(false).with_context(|| "Failed to extract assets")?;
+
+    link_ksud_to_bin()?;
+
+    if let Some(libadbroot) = libadbroot {
+        ensure_dir_exists(defs::LIBRARY_DIR)?;
+        let _ = std::fs::remove_file(defs::LIBADBROOT_PATH);
+        let _ = std::fs::copy(libadbroot, defs::LIBADBROOT_PATH);
+    }
+
+    Ok(())
+}
+
 pub fn install(libadbroot: Option<PathBuf>, data_path: Option<PathBuf>) -> Result<()> {
     ensure_dir_exists(defs::ADB_DIR)?;
     let _ = std::fs::remove_file(defs::DAEMON_PATH);
@@ -285,6 +327,7 @@ pub fn uninstall(package_name: &str) -> Result<()> {
     std::fs::remove_dir_all(defs::WORKING_DIR).ok();
     std::fs::remove_file(defs::DAEMON_PATH).ok();
     std::fs::remove_dir_all(defs::MODULE_DIR).ok();
+    std::fs::remove_dir_all(defs::PREINIT_DIR_VOLD).ok();
     std::fs::remove_dir_all(defs::PREINIT_DIR_WATCHDOG).ok();
     std::fs::remove_dir_all(defs::PREINIT_DIR_DEFAULT).ok();
     println!("- Restore boot image..");
@@ -319,6 +362,8 @@ pub fn daemonize_with<F: FnOnce() -> Result<()>>(use_init_pgrp: bool, configure:
     Ok(())
 }
 
+// Upstream parity: kept although this fork's late-load never daemonizes.
+#[allow(dead_code)]
 pub fn daemonize(use_init_pgrp: bool) -> Result<()> {
     daemonize_with(use_init_pgrp, || Ok(()))
 }
@@ -398,4 +443,51 @@ pub fn detach_process_group(use_init_pgrp: bool) {
     if let Err(e2) = setpgid(None, None) {
         log::error!("failed to set process group: {e2:?}");
     }
+}
+
+pub fn set_partitions_ro() -> i32 {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::io::AsRawFd;
+
+    const PARTITIONS: &[&str] = &[
+        "boot",
+        "dtbo",
+        "init_boot",
+        "vendor_boot",
+        "super",
+        "optics",
+        "prism",
+        "vbmeta",
+    ];
+    const BLKROSET: libc::c_int = 0x125d;
+
+    let mut count = 0i32;
+
+    for base in PARTITIONS {
+        for suffix in ["", "_a", "_b"] {
+            let path = format!("/dev/block/by-name/{base}{suffix}");
+
+            let std::result::Result::Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+
+            match file.metadata() {
+                std::result::Result::Ok(m) if m.file_type().is_block_device() => {}
+                _ => continue,
+            }
+
+            let on: libc::c_int = 1;
+            let ret = unsafe { libc::ioctl(file.as_raw_fd(), BLKROSET, &on) };
+            if ret == 0 {
+                count += 1;
+            } else {
+                log::warn!(
+                    "set_partitions_ro: BLKROSET failed for {path}: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+    }
+
+    count
 }

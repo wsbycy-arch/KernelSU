@@ -23,6 +23,9 @@ mod debug;
 mod defs;
 #[cfg(target_os = "android")]
 mod feature;
+mod feature_id;
+#[cfg(target_os = "android")]
+mod hot_install;
 #[cfg(target_os = "android")]
 mod init_event;
 #[cfg(target_os = "android")]
@@ -40,6 +43,8 @@ mod module;
 #[cfg(target_os = "android")]
 mod module_config;
 #[cfg(target_os = "android")]
+mod preinit;
+#[cfg(target_os = "android")]
 mod profile;
 #[cfg(target_os = "android")]
 mod resetprop;
@@ -49,6 +54,8 @@ mod restorecon;
 mod sepolicy;
 #[cfg(target_os = "android")]
 mod soft_reboot;
+#[cfg(target_os = "android")]
+mod soft_reboot_ext;
 #[cfg(target_os = "android")]
 mod su;
 #[cfg(target_os = "android")]
